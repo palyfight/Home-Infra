@@ -54,6 +54,20 @@ services:
       - qbit
     restart: unless-stopped
 
+  # Host metrics API for the "Homeserver Load" widgets (I/O wait = time spent waiting on the NAS).
+  # Host networking + host PID so it sees the real interfaces and processes; API only, no web UI.
+  glances:
+    image: nicolargo/glances:4.5.10 # pinned: homepage 2.4 widgets read the Glances v4 API; 5.x serves v5
+    container_name: glances
+    pid: host
+    network_mode: host # API on 192.168.1.176:61208
+    environment:
+      GLANCES_OPT: "-w --disable-webui"
+      TZ: ${TZ}
+    volumes:
+      - /etc/os-release:/etc/os-release:ro
+    restart: unless-stopped
+
   speedtest-tracker:
     image: lscr.io/linuxserver/speedtest-tracker:latest
     container_name: speedtest-tracker

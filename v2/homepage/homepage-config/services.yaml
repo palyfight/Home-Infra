@@ -147,6 +147,40 @@
         server: my-docker
         container: labelarr # Shows CPU/RAM for this specific container
 
+- Homeserver Load:
+    # From Glances on the server (homepage stack). The NAS has no API of its own here, so its
+    # load shows up as I/O wait: the share of CPU time the server spends waiting on disk/NFS.
+    # Healthy is near 0%; sustained 30%+ means the NAS can't keep up.
+    - I/O Wait:
+        icon: mdi-harddisk
+        description: Time spent waiting on the NAS
+        widget:
+          type: customapi
+          url: http://192.168.1.176:61208/api/4/cpu
+          refreshInterval: 5000
+          mappings:
+            - field: iowait
+              label: I/O wait
+              format: percent
+            - field: total
+              label: CPU busy
+              format: percent
+    - CPU:
+        widget:
+          type: glances
+          url: http://192.168.1.176:61208
+          version: 4
+          metric: cpu
+          chart: true
+    - LAN Traffic:
+        description: enp1s0, mostly NFS to/from the NAS
+        widget:
+          type: glances
+          url: http://192.168.1.176:61208
+          version: 4
+          metric: network:enp1s0
+          chart: true
+
 - Cloud/Networking:
     - Tailscale Admin:
         icon: si-tailscale # Simple Icons for Tailscale

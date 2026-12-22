@@ -11,4 +11,8 @@ services:
     container_name: media-janitor
     network_mode: host
     env_file: .env
+    volumes:
+      # Same path the arrs and qBittorrent use, so arr history paths match as-is.
+      # Read-write: leftover download folders are deleted here (see janitor.py).
+      - /mnt/nas/torrents:/data/torrents
     restart: unless-stopped

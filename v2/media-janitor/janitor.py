@@ -8,6 +8,8 @@ trash tag and, for each one, in this order:
                    grabbed for it, found by the download hashes in arr history
   2. Radarr/Sonarr - deletes the movie/series and its files, and adds an import
                    exclusion so lists / Jellyseerr don't bring it back
+     Leftovers   - deletes old download folders for it that qBittorrent no longer
+                   tracks (see below)
   3. Jellyfin    - removes the matching library item
   4. Plex        - deletes the item, which also removes the tag (the work marker)
 
@@ -16,13 +18,19 @@ next cycle. Plex is always last, so an item stays tagged until every other
 service is clean. Every step treats "not found" as already done, so re-running
 the same item is safe.
 
-This script never deletes files itself: each service deletes its own data
-through its API (so a Sonarr/Radarr recycle bin, if set, still applies).
+Each service deletes its own data through its API (so a Sonarr/Radarr recycle
+bin, if set, still applies). The one exception is leftover downloads: torrents
+removed from qBittorrent without their files leave folders in TORRENTS_DIR that
+no service owns any more. Arr history records where each import came from
+(droppedPath), so those folders are found from it and deleted here, only when
+qBittorrent doesn't track them and no file in them is still hardlinked (i.e.
+nothing in the library still uses it). Failures there are logged, never fatal.
 """
 
 import logging
 import os
 import posixpath
+import shutil
 import signal
 import sys
 import time
@@ -191,12 +199,22 @@ class Arr:
                 matches.append(e)
         return matches
 
-    def download_hashes(self, entry):
+    def history(self, entry):
         if self.resource == "movie":
             records = self._req("GET", "/api/v3/history/movie", params={"movieId": entry["id"]})
         else:
             records = self._req("GET", "/api/v3/history/series", params={"seriesId": entry["id"]})
-        return {r["downloadId"].lower() for r in records or [] if r.get("downloadId")}
+        return records or []
+
+    @staticmethod
+    def download_hashes(records):
+        return {r["downloadId"].lower() for r in records if r.get("downloadId")}
+
+    @staticmethod
+    def dropped_paths(records):
+        """Where each import was taken from in the download folder."""
+        return {r["data"]["droppedPath"] for r in records
+                if (r.get("data") or {}).get("droppedPath")}
 
     def delete(self, entry, add_exclusion):
         exclusion_param = "addImportExclusion" if self.resource == "movie" else "addImportListExclusion"
@@ -247,6 +265,69 @@ class QBit:
     def delete(self, hashes):
         self._req("POST", "/api/v2/torrents/delete",
                   data={"hashes": "|".join(sorted(hashes)), "deleteFiles": "true"})
+
+    def tracked_paths(self):
+        """Paths of every torrent's data: content_path, and save_path/name for torrents
+        still fetching metadata (their content_path is "", which must never count as a
+        path, or it would cover everything)."""
+        paths = set()
+        for t in self._req("GET", "/api/v2/torrents/info").json():
+            if not t.get("name"):
+                continue
+            for p in (t.get("content_path"), posixpath.join(t.get("save_path") or "", t["name"])):
+                if p and p.startswith("/"):
+                    paths.add(norm(p))
+        return paths
+
+
+# --------------------------------------------------------------------------- leftover downloads
+
+class Leftovers:
+    """Download folders in TORRENTS_DIR (<root>/<category>/<release>) left behind
+    after their torrent was removed from qBittorrent."""
+
+    def __init__(self, root):
+        self.root = norm(root)
+
+    def candidates(self, dropped_paths):
+        """Map arr droppedPaths to their <root>/<category>/<release> entry."""
+        out = set()
+        for p in dropped_paths:
+            rel = posixpath.relpath(norm(p), self.root)
+            parts = rel.split("/")
+            if rel.startswith("..") or len(parts) < 2 or not parts[1]:
+                continue  # outside the download folder, or a category folder itself
+            out.add(posixpath.join(self.root, parts[0], parts[1]))
+        return {p for p in out if os.path.lexists(p)}
+
+    @staticmethod
+    def _files(path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            return [os.path.join(dp, f) for dp, _, fs in os.walk(path) for f in fs]
+        return [path]
+
+    def blocker(self, path, tracked):
+        """Why `path` must not be deleted, or None if it can be."""
+        if posixpath.dirname(posixpath.dirname(path)) != self.root:
+            return "not a <category>/<release> entry"
+        for q in tracked:
+            if q == path or q.startswith(path + "/") or path.startswith(q + "/"):
+                return "still tracked by qBittorrent"
+        for f in self._files(path):
+            if os.path.islink(f):
+                return f"contains a symlink ({os.path.basename(f)})"
+            if os.lstat(f).st_nlink > 1:
+                return f"still hardlinked ({os.path.basename(f)})"
+        return None
+
+    def size(self, path):
+        return sum(os.lstat(f).st_size for f in self._files(path))
+
+    def delete(self, path):
+        if os.path.isdir(path) and not os.path.islink(path):
+            shutil.rmtree(path)
+        else:
+            os.remove(path)
 
 
 # --------------------------------------------------------------------------- Jellyfin
@@ -305,6 +386,12 @@ class Janitor:
         self.jellyfin = self._optional("Jellyfin", "JELLYFIN_API_KEY",
                                        lambda k: Jellyfin(env("JELLYFIN_URL", "http://localhost:8096"), k))
         self.qbit = QBit(env("QBIT_URL", "http://localhost:8080"), env("QBIT_USER"), env("QBIT_PASS", ""))
+        torrents_dir = env("TORRENTS_DIR", "/data/torrents")
+        if os.path.isdir(torrents_dir):
+            self.leftovers = Leftovers(torrents_dir)
+        else:
+            log.warning("TORRENTS_DIR %s is not mounted: leftover downloads will not be cleaned", torrents_dir)
+            self.leftovers = None
 
     @staticmethod
     def _optional(name, key_var, build):
@@ -335,10 +422,15 @@ class Janitor:
 
         # Collect everything first: arr history (the torrent hashes) is gone once the arr entry is deleted.
         entries = arr.find(item) if arr else []
-        hashes = set()
+        hashes, dropped = set(), set()
         for e in entries:
-            hashes |= arr.download_hashes(e)
+            records = arr.history(e)
+            hashes |= arr.download_hashes(records)
+            dropped |= arr.dropped_paths(records)
         torrents = self.qbit.existing(hashes) if hashes else []
+        torrent_paths = {norm(t["content_path"]) for t in torrents if t.get("content_path")}
+        # Download folders for this item that the torrent deletion above won't cover.
+        leftovers = sorted(self.leftovers.candidates(dropped) - torrent_paths) if self.leftovers else []
         jf_items = self.jellyfin.find(item) if self.jellyfin else []
 
         log.info("%s %s [%s]", "Would delete" if self.dry_run else "Deleting", item.name, item.kind)
@@ -346,6 +438,8 @@ class Janitor:
             log.info("  qBittorrent: %s", t.get("name"))
         for e in entries:
             log.info("  %s: %s  (%s)", arr.name, e.get("title"), e.get("path"))
+        for p in leftovers:
+            log.info("  Leftover download: %s", p)
         for j in jf_items:
             log.info("  Jellyfin: %s  (%s)", j.get("Name"), j.get("Path"))
         log.info("  Plex: %s", ", ".join(item.paths) or "(no files)")
@@ -359,12 +453,35 @@ class Janitor:
             self.qbit.delete({t["hash"] for t in torrents})
         for e in entries:
             arr.delete(e, self.add_exclusion)
+        if leftovers:
+            self.clean_leftovers(item, leftovers)
         for j in jf_items:
             self.jellyfin.delete(j["Id"])
         if self.plex.delete(item):
             log.info("Done: %s", item.name)
         else:
             log.info("Removed %s everywhere except Plex; will retry Plex next cycle", item.name)
+
+    def clean_leftovers(self, item, paths):
+        """Delete leftover download folders. Runs after the arr deleted the library files,
+        so a file that is still hardlinked means something else uses it: skip that folder.
+        Never fatal: arr history is gone after the arr delete, so a retry couldn't redo it."""
+        try:
+            tracked = self.qbit.tracked_paths()
+        except Exception as e:
+            log.error("  Leftovers for %s skipped: can't list qBittorrent torrents: %s", item.name, e)
+            return
+        for p in paths:
+            try:
+                reason = self.leftovers.blocker(p, tracked)
+                if reason:
+                    log.info("  Kept leftover %s: %s", p, reason)
+                    continue
+                size = self.leftovers.size(p)
+                self.leftovers.delete(p)
+                log.info("  Deleted leftover %s (%.1f GB)", p, size / 1e9)
+            except Exception as e:
+                log.error("  Failed to delete leftover %s: %s", p, e)
 
     def loop(self, interval):
         log.info("Watching Plex tag %r (in: %s) every %ss (dry run: %s)",
