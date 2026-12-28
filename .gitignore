@@ -6,7 +6,7 @@ declutarr_config.yaml
 homepage-config/logs
 
 .env
-.log
+*.log
 
 *.py
 !v2/media-janitor/janitor.py
