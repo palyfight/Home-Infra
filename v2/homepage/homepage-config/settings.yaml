@@ -27,9 +27,6 @@ layout:
   Cloud/Networking:
     style: row
     columns: 3
-  Gaming:
-    style: row
-    columns: 1
   Utilities:
     style: row
     columns: 3

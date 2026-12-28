@@ -195,14 +195,6 @@
         href: http://192.168.1.105:9999/desktop/?os=ugospro#/
         description: NAS Administration Interface
 
-- Gaming:
-    - Crafty:
-        icon: mdi-minecraft
-        href: https://192.168.1.176:8443
-        description: Minecraft Server Manager
-        server: my-docker
-        container: crafty_container
-
 - Utilities:
     - Mealie:
         icon: mealie.png
