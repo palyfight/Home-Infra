@@ -41,6 +41,7 @@
         container: jellyfin
         widget:
           type: jellyfin
+          version: 2 # Jellyfin 10.11+ dropped the /emby/... endpoints that version 1 calls
           url: http://192.168.1.176:8096
           key: "{{HOMEPAGE_VAR_JELLYFIN_KEY}}" # Dashboard > API Keys
           enableBlocks: true # Shows active streams
